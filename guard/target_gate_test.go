@@ -138,7 +138,7 @@ func TestTargetOnlyGuardRecordsBlocksOnly(t *testing.T) {
 	ctx := gateOn(context.Background(), "7", time.Minute)
 	calls := []struct{ tool, input string }{
 		{"Bash", `{"command":"curl https://app.example.com/"}`}, {"WebFetch", fetchApp}, {"TodoWrite", `{"todos":[]}`},
-		{"add_intent", `{"summary":"probe https://app.example.com/"}`}, {"shell_send", `{"text":"nc 203.0.113.7 22\n"}`},
+		{"add_intent", `{"summary":"probe https://app.example.com/"}`}, {"shell_read", `{"session_id":"test"}`},
 		{"ExecuteExtraTool", `{"tool_name":"mcp__scan__run","params":{"target":"203.0.113.7"}}`},
 	}
 	for round := 0; round < 50; round++ {

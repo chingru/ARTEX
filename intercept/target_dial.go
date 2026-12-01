@@ -75,9 +75,9 @@ func (i *Interceptor) baseDialer() func(ctx context.Context, network, addr strin
 // address names, with a fresh lookup. URL rules are not matched: they ran on
 // the URL at the hook and on each hop in RedirectCheck.
 //
-// A derived exemption, and a pin that is name-only for this connection, dial
-// the address as received. A stored exemption that holds, and a pin that
-// holds every address of the lookup, dial those addresses and nothing else.
+// A derived exemption dials the address as configured. Other connections
+// dial only the addresses checked in this lookup. A name-only pin skips the
+// approved IP list comparison but still uses the checked addresses here.
 func (i *Interceptor) dialTarget(ctx context.Context, scope TargetScope, toolName, network, addr string) (net.Conn, error) {
 	input, _ := json.Marshal(map[string]string{"dial": addr})
 	ctx = WithCall(ctx, toolName, input)
@@ -103,12 +103,11 @@ func (i *Interceptor) dialTarget(ctx context.Context, scope TargetScope, toolNam
 		}
 		return nil, blocked(res)
 	}
-	switch ct := c.checked[0]; ct.cover {
-	case coverDerived, coverNameOnly:
+	ct := c.checked[0]
+	if ct.derivedExempt {
 		return i.baseDialer()(ctx, network, addr)
-	default:
-		return i.dialAddrs(ctx, network, ct.ips, t.Port)
 	}
+	return i.dialAddrs(ctx, network, ct.ips, t.Port)
 }
 
 // addrTarget reads the address net/http dials, host:port with the host in
@@ -342,12 +341,11 @@ func (i *Interceptor) resolveTargetUDP4(ctx context.Context, scope TargetScope, 
 		}
 		return nil, blocked(res)
 	}
-	switch ct := c.checked[0]; ct.cover {
-	case coverDerived, coverNameOnly:
+	ct := c.checked[0]
+	if ct.derivedExempt {
 		return resolvePlainUDP4(ctx, addr)
-	default:
-		return firstIPv4UDPAddr(ct.ips, t.Port)
 	}
+	return firstIPv4UDPAddr(ct.ips, t.Port)
 }
 
 func firstIPv4UDPAddr(ips []string, port int) (*net.UDPAddr, error) {

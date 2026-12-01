@@ -74,16 +74,20 @@ services:
       - "${ARTEX_BIND_ADDR:-127.0.0.1}:8787:8787"
       - "127.0.0.1:8788:8788"
     volumes:
-      # Bind the runtime data directory (traffic index, task files, transcripts, etc.) to data/ in the project root,
-      # so it is easy to inspect/back up on the host and survives container rebuilds.
-      - ./data:/app/data
-      # JWT signing key and secret key (jwt.key, secret.key), kept out of data/, which the file manager browses.
-      # Persisting it keeps users signed in across container rebuilds.
-      - ./keys:/app/keys
-      # Mount skills/ from the project root into the container (overriding the image's built-in /app/skills);
-      # skill changes require no image rebuild — the container reads the host copy.
-      - ./skills:/app/skills
+      # Named volume, not a host bind mount: Docker Desktop on macOS does not enforce Unix
+      # permissions on bind mounts, so the executor (uid 10001) could write here. A named
+      # volume lives inside the Linux VM with normal ownership, so the 0700 root-owned
+      # layout is enforced. Runtime data (traffic index, task files, transcripts).
+      - artex-data:/app/data
+      # JWT signing key and secret key (jwt.key, secret.key). Named volume, root-owned and
+      # unreadable by the executor. Keeps users signed in across container rebuilds.
+      - artex-keys:/app/keys
+      # Read-only: the executor must not be able to alter the skill instructions it loads.
+      # Skill changes still need no image rebuild; the container reads the host copy.
+      - ./skills:/app/skills:ro
     restart: unless-stopped
 
 volumes:
   pgdata:
+  artex-data:
+  artex-keys:

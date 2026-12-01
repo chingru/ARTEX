@@ -63,8 +63,9 @@ binary via `server/webui_embed.go` when built with `-tags embedui`.
 6. **Tools and traffic.** Shell and HTTP/WebFetch calls go through the recording proxy
    and the egress governor. Platform-owned HTTP clients use `intercept.PinnedDialer`
    and `intercept.RedirectCheck`, so a redirect or a direct retry is re-checked at
-   dial time. When a proxy is in the path the gate records the pin as name-only: the
-   proxy makes the outbound connection, so no IP binding can be claimed.
+   dial time. ARTEX connects its own sockets to the checked addresses. When an
+   upstream proxy resolves the final destination, the gate records the pin as
+   name-only because the proxy controls that final connection.
 7. **Findings.** `addFinding` (`agent/tools.go`) records severity, class, confidence and
    asset references; `db/findings.go` dedups and keeps the status workflow. Evidence is
    linked to captured traffic (`traffic/evidence.go`, `db/finding_traffic.go`).
@@ -90,7 +91,7 @@ binary via `server/webui_embed.go` when built with `-tags embedui`.
 | --- | --- |
 | Tool output → model | Norma's untrusted-output boundary: nonce-tagged markers around tool results. On by default; `ARTEX_UNTRUSTED_BOUNDARY=0` disables it. See `agent/untrusted_boundary.go` |
 | Command → host | Allow rules match one Bash simple command with the exact prefix: a pipeline, redirection, wrapper (`env`, `sudo`, `xargs`, `find -exec`, a shell `-c`), substitution or expansion does not inherit an allow. Deny and ask rules also inspect every simple command inside wrappers, lists and pipelines. `ArgvPrefixOf` derives the human-readable prefix |
-| URL → network | Target gate + `PinnedDialer` + `RedirectCheck`: scope decisions are re-made against a fresh DNS lookup at dial time, and without a proxy the client connects only to the addresses it compared; with a proxy the pin is name-only |
+| URL → network | Target gate + `PinnedDialer` + `RedirectCheck`: With the gate enabled, ARTEX rechecks DNS at dial time, rejects restricted DNS answers, and opens managed sockets only to checked addresses or configured platform endpoints. An upstream proxy controls the final destination it dials |
 | Secrets → disk/log | `db/secrets.go` seals API keys, proxy credentials, MCP env, task credentials and captured auth headers with AES-256-GCM, nonce per value, AAD `table.column`. JWT keys live in `KeyDir()`, never in the browsable data dir. The boot snapshot logs only `config.Redact(dsn)` |
 | Approval → audit | Every decision records the approver (`jwtSubject`), source and decision; history is queryable through `/api/intercept/history` and `/api/intercept/history/{id}` (with `/execution` for the audit detail). `/api/tasks/{id}/intercept-rules` manages rules, not history |
 

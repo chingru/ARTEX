@@ -119,23 +119,14 @@ type targetCheck struct {
 	checked []*checkedTarget
 }
 
-// What let a target pass, recorded in checkedTarget.cover.
-const (
-	coverDerived  = "derived"   // an exemption derived from the configuration
-	coverStored   = "stored"    // a stored exemption that holds
-	coverPin      = "pin"       // a pin that holds every resolved address
-	coverNameOnly = "name_only" // a pin that is name-only for this call
-)
-
-// checkedTarget is one target of the call and what the gate learned about it.
 type checkedTarget struct {
 	Target
-	ips        []string // resolved addresses; the literal itself for an IP or a CIDR
-	resolver   string
-	resolvedAt time.Time
-	err        error // the name did not resolve
-	exemptVoid bool
-	cover      string // what let the target pass; empty when nothing did
+	ips           []string // resolved addresses; the literal itself for an IP or a CIDR
+	resolver      string
+	resolvedAt    time.Time
+	err           error // the name did not resolve
+	exemptVoid    bool
+	derivedExempt bool // matched a configured platform endpoint
 }
 
 func (t Target) String() string {
@@ -221,13 +212,21 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 	for _, ct := range checked {
 		key := db.TargetKey(ct.Host, ct.Port)
 		if ex.derived[key] {
-			ct.cover = coverDerived
+			ct.derivedExempt = true
 			uses = append(uses, func() { c.exemptUsed(ct, ex.digest) })
 			continue
 		}
+		// Prevent a hostname approval from reaching local infrastructure.
+		// Check every answer, including mixed public and local DNS replies.
+		if c.fresh && ct.Kind == TargetDomain {
+			for _, ip := range ct.ips {
+				if ValidateExemptionHost(ip) != nil {
+					return c.block(TargetRuleBlocked, "rule_blocked", ct, fmt.Sprintf("%s resolves to a restricted connection address (%s)", ct.Target, ip))
+				}
+			}
+		}
 		if ex.stored[key] {
 			if exemptionHolds(ct) {
-				ct.cover = coverStored
 				uses = append(uses, func() { c.exemptUsed(ct, ex.digest) })
 				continue
 			}
@@ -255,10 +254,6 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 			pin = coveringPin(pins, ct.ips, nameOnly)
 		}
 		if pin != nil {
-			ct.cover = coverPin
-			if nameOnly || pin.NameOnlyEffective {
-				ct.cover = coverNameOnly
-			}
 			uses = append(uses, func() { c.pinUsed(ct, pin, nameOnly) })
 			continue
 		}

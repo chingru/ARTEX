@@ -51,6 +51,44 @@ func argvCompoundMatches(tokens []string, toolName string, input []byte) bool {
 	return bashCommandMatchesArgv(tokens, in.Command, 0)
 }
 
+// PipesIntoShell checks for a shell receiving a pipeline, including a
+// path-qualified or quoted executable and the wrappers known to argv rules.
+func PipesIntoShell(command string) bool {
+	if !strings.Contains(command, "|") {
+		return false
+	}
+	f, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
+	if err != nil {
+		return false
+	}
+	found := false
+	syntax.Walk(f, func(n syntax.Node) bool {
+		if found {
+			return false
+		}
+		pipe, ok := n.(*syntax.BinaryCmd)
+		if !ok || pipe.Op != syntax.Pipe && pipe.Op != syntax.PipeAll {
+			return true
+		}
+		call, ok := pipe.Y.Cmd.(*syntax.CallExpr)
+		if !ok || len(call.Args) == 0 {
+			return true
+		}
+		words := make([]callWord, len(call.Args))
+		for i, word := range call.Args {
+			words[i] = callWordOf(word)
+		}
+		for _, shell := range []string{"sh", "bash", "zsh", "dash", "ksh", "fish"} {
+			if callMatchesArgv([]string{shell}, words, 0) {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
 func bashCommandMatchesArgv(rule []string, command string, depth int) bool {
 	f, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
 	if err != nil {

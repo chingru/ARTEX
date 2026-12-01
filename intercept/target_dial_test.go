@@ -274,8 +274,9 @@ func TestPinnedDialDerivedExemptionDialsByName(t *testing.T) {
 }
 
 // A pin that is name-only for this connection, by its mark or because the
-// upstream proxy is set now, is dialled by name: the platform does not bind it.
-func TestPinnedDialNameOnlyPinDialsByName(t *testing.T) {
+// upstream proxy is set now, uses the fresh checked addresses without
+// comparing them to the addresses stored on the pin.
+func TestPinnedDialNameOnlyPinUsesCheckedAddresses(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		marked  bool
@@ -284,15 +285,49 @@ func TestPinnedDialNameOnlyPinDialsByName(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			g, rec := dialGate(t)
 			srv, _, port := pinnedServer(t, "name-only")
-			rec.route("app.example.com:"+port, srv.Listener.Addr().String())
+			rec.route("203.0.113.9:"+port, srv.Listener.Addr().String())
 			g.res.set("app.example.com", "203.0.113.9")
 			g.pin("app.example.com", atoiPort(t, port), "203.0.113.7").NameOnlyEffective = tc.marked
 			g.ic.SetUpstreamProxyCheck(func() bool { return tc.proxied })
 			if body, err := get(g.ctx(), pinnedClient(true), "http://app.example.com:"+port+"/"); err != nil || body != "name-only" {
 				t.Fatalf("fetch: %q, %v", body, err)
 			}
-			if got := rec.calls(); !slices.Equal(got, []string{"app.example.com:" + port}) {
-				t.Fatalf("dialled %v, want the name", got)
+			if got := rec.calls(); !slices.Equal(got, []string{"203.0.113.9:" + port}) {
+				t.Fatalf("dialled %v, want only the checked address", got)
+			}
+		})
+	}
+}
+
+func TestPinnedConnectionsRefuseRestrictedAddresses(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		host string
+		ips  []string
+	}{
+		{"loopback answer", "app.example.com", []string{"127.0.0.1"}},
+		{"mixed public and loopback answers", "app.example.com", []string{"203.0.113.9", "::1"}},
+		{"link-local answer", "app.example.com", []string{"169.254.169.254"}},
+		{"metadata answer", "app.example.com", []string{"fd00:ec2::254"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, rec := dialGate(t)
+			g.res.set(tc.host, tc.ips...)
+			g.pin(tc.host, 443, tc.ips...).NameOnlyEffective = true
+			addr := net.JoinHostPort(tc.host, "443")
+			if conn, err := PinnedDialer("WebFetch", true)(g.ctx(), "tcp", addr); err == nil {
+				conn.Close()
+				t.Fatal("restricted TCP destination was dialled")
+			} else if code, ok := IsTargetBlocked(err); !ok || code != TargetRuleBlocked {
+				t.Fatalf("TCP refusal = %v", err)
+			}
+			if _, err := PinnedUDP4Resolver("socks5-udp", true)(g.ctx(), addr); err == nil {
+				t.Fatal("restricted UDP destination was accepted")
+			} else if code, ok := IsTargetBlocked(err); !ok || code != TargetRuleBlocked {
+				t.Fatalf("UDP refusal = %v", err)
+			}
+			if got := rec.calls(); len(got) != 0 {
+				t.Fatalf("unexpected dial calls: %v", got)
 			}
 		})
 	}

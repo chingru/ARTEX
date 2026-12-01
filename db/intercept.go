@@ -166,11 +166,14 @@ func (d *DB) CreateDecidedIntercept(ruleID, convID int64, taskID, agentName, too
 	if ruleID != 0 {
 		ruleIDPtr = &ruleID
 	}
-	// Rows logged here were settled without a human: by the matching rule, or by
-	// the model judge when no rule owns the decision.
+	// Code-owned built-in rules carry their name in the audit instead of
+	// referencing an editable intercept_rules row.
 	decidedBy := "model"
-	if ruleID != 0 {
+	switch {
+	case ruleID != 0:
 		decidedBy = "rule"
+	case len(audits) > 0 && audits[0] != nil && strings.HasPrefix(audits[0].RuleName, "[built-in]"):
+		decidedBy = "system"
 	}
 	var id int64
 	err := d.QueryRow(`

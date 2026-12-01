@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -21,9 +22,7 @@ const (
 	// Allow multipart headers and boundaries in addition to the file data.
 	chatUploadMultipartOverhead = 1 << 20 // 1 MiB
 	chatUploadLimitMessage      = "files exceed the 512 MiB upload limit"
-	// maxUploadNameTries bounds the name-1, name-2, … search. A Stat error that
-	// is not "not exist" (a component the filesystem rejects) must stop the
-	// search instead of spinning.
+	// maxUploadNameTries bounds the number of filename suffixes tried.
 	maxUploadNameTries = 10000
 )
 
@@ -75,28 +74,43 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid id")
 		return
 	}
-	base := filepath.Join(s.m.dir, sub, id) // the directory uploads/ goes in
+	relBase := filepath.Join(sub, id)
 	if taskScoped {
 		t := s.m.ResolveTask(id)
 		if t == nil {
 			writeErr(w, 404, "task not found")
 			return
 		}
-		if !s.engine.beginTaskOperation(id) {
+		if !s.engine.beginTaskOperation(t.ID) {
 			writeErr(w, http.StatusConflict, "Task is being deleted; cannot upload attachments")
 			return
 		}
-		defer s.engine.decInflight(id)
-		taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-		base = agent.EnsureRunDir(s.m.dir, taskID, 0)
-	} else if sub == "sessions" {
-		base = agent.EnsureSessionDir(s.m.dir, id)
+		defer s.engine.decInflight(t.ID)
+		taskID, err := strconv.ParseInt(t.ID, 10, 64)
+		if err != nil {
+			writeErr(w, 500, "invalid resolved task id")
+			return
+		}
+		relBase = filepath.Join(sub, strconv.FormatInt(taskID, 10), "main")
+		if s.execPriv.Enabled {
+			agent.EnsureRunDir(s.m.dir, taskID, 0)
+		}
+	} else if sub == "sessions" && s.execPriv.Enabled {
+		agent.EnsureSessionDir(s.m.dir, id)
 	}
-	dir := filepath.Join(base, "uploads")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	workspace, err := os.OpenRoot(s.m.dir)
+	if err != nil {
+		writeErr(w, 500, "failed to open workspace: "+err.Error())
+		return
+	}
+	defer workspace.Close()
+	relDir := filepath.Join(relBase, "uploads")
+	dir, err := openUploadDir(workspace, relDir)
+	if err != nil {
 		writeErr(w, 500, "failed to create directory: "+err.Error())
 		return
 	}
+	defer dir.Close()
 	r.Body = http.MaxBytesReader(w, r.Body, maxChatUpload+chatUploadMultipartOverhead)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		var sizeErr *http.MaxBytesError
@@ -127,51 +141,91 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 			continue
 		}
-		dest, err := uniqueUploadPath(dir, name)
+		src, err := hdr.Open()
 		if err != nil {
 			writeErr(w, 500, "Save failed: "+err.Error())
 			return
 		}
-		if err := saveUpload(hdr, dest); err != nil {
+		finalName, err := saveChatUpload(dir, name, src)
+		src.Close()
+		if err != nil {
 			writeErr(w, 500, "Save failed: "+err.Error())
 			return
 		}
-		base := filepath.Base(dest)
-		out = append(out, chatAttachment{Name: base, Path: "uploads/" + base, Size: hdr.Size, Abs: dest})
+		out = append(out, chatAttachment{
+			Name: finalName, Path: "uploads/" + finalName, Size: hdr.Size,
+			Abs: filepath.Join(s.m.dir, relDir, finalName),
+		})
 	}
 	writeJSON(w, 200, map[string]any{"attachments": out})
 }
 
-// uniqueUploadPath returns dir/name, or dir/name-1, dir/name-2… when it already exists,
-// so re-uploading the same filename never clobbers a prior attachment.
-func uniqueUploadPath(dir, name string) (string, error) {
-	if dest, ok, err := uploadPathFree(filepath.Join(dir, name)); err != nil || ok {
-		return dest, err
+// openUploadDir anchors each component before looking up the next one.
+func openUploadDir(workspace *os.Root, rel string) (*os.Root, error) {
+	if rel == "." || !filepath.IsLocal(rel) {
+		return nil, fmt.Errorf("invalid upload directory %q", rel)
 	}
-	ext := filepath.Ext(name)
-	stem := strings.TrimSuffix(name, ext)
-	for i := 1; i <= maxUploadNameTries; i++ {
-		cand := filepath.Join(dir, fmt.Sprintf("%s-%d%s", stem, i, ext))
-		dest, ok, err := uploadPathFree(cand)
-		if err != nil || ok {
-			return dest, err
+	dir, err := workspace.OpenRoot(".")
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range strings.Split(filepath.Clean(rel), string(filepath.Separator)) {
+		next, err := openUploadSubdir(dir, name)
+		dir.Close()
+		if err != nil {
+			return nil, err
 		}
+		dir = next
 	}
-	return "", fmt.Errorf("no free name for upload %q", name)
+	return dir, nil
 }
 
-// uploadPathFree reports whether path can be created. ok is false when a file
-// or a symlink (including a dangling one) is already there. Any other Lstat
-// error is returned so the caller stops.
-func uploadPathFree(path string) (dest string, ok bool, err error) {
-	_, err = os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return path, true, nil
+func openUploadSubdir(parent *os.Root, name string) (*os.Root, error) {
+	if err := parent.Mkdir(name, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, err
 	}
+	before, err := parent.Lstat(name)
 	if err != nil {
-		return "", false, err
+		return nil, err
 	}
-	return "", false, nil
+	if !before.IsDir() {
+		return nil, fmt.Errorf("upload path component %q must be a directory", name)
+	}
+	dir, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	after, err := dir.Stat(".")
+	if err != nil || !os.SameFile(before, after) {
+		dir.Close()
+		return nil, fmt.Errorf("upload directory %q changed while opening it", name)
+	}
+	return dir, nil
+}
+
+func saveChatUpload(dir *os.Root, name string, src io.Reader) (string, error) {
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	for i := 0; i <= maxUploadNameTries; i++ {
+		candidate := name
+		if i > 0 {
+			candidate = fmt.Sprintf("%s-%d%s", stem, i, ext)
+		}
+		out, err := dir.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		_, copyErr := io.Copy(out, src)
+		if err := errors.Join(copyErr, out.Close()); err != nil {
+			_ = dir.Remove(candidate)
+			return "", err
+		}
+		return candidate, nil
+	}
+	return "", fmt.Errorf("no free name for upload %q", name)
 }
 
 // composeAgentMessage appends an attachment manifest to the user's message so the agent

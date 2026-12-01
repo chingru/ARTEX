@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -59,13 +60,18 @@ func TestOpenUploadFileNoFollowRejectsSymlink(t *testing.T) {
 	}
 }
 
-func TestUniqueUploadPathSkipsDanglingSymlink(t *testing.T) {
+func TestSaveChatUploadSkipsDanglingSymlink(t *testing.T) {
 	dir := t.TempDir()
 	dangling := filepath.Join(dir, "note.txt")
 	if err := os.Symlink(filepath.Join(dir, "nonexistent"), dangling); err != nil {
 		t.Skipf("symlink: %v", err)
 	}
-	got, err := uniqueUploadPath(dir, "note.txt")
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	got, err := saveChatUpload(root, "note.txt", strings.NewReader("uploaded"))
 	if err != nil {
 		t.Fatal(err)
 	}
